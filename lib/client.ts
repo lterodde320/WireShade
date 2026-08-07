@@ -154,6 +154,19 @@ export class WireShadeClient extends EventEmitter {
     this.state = "connecting";
     this.emit("stateChange", this.state);
 
+    this.servers.forEach((s) => s.close());
+    this.servers = [];
+
+    if (this.agents.http) this.agents.http.destroy();
+    if (this.agents.https) this.agents.https.destroy();
+    if (this.agents.tcp) this.agents.tcp.destroy();
+
+    if (this.gw) {
+      try {
+        (this.gw as any).close();
+      } catch (_) {}
+    }
+
     try {
       this.gw = new NativeWireShadeClass(
         this.config.wireguard!.privateKey,

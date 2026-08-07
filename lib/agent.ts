@@ -155,6 +155,14 @@ export class WireShadeAgent extends http.Agent {
         stream.ref = () => stream
         stream.unref = () => stream
 
+        stream.destroy = () => {
+            try {
+                const conn = (stream as WireShadeDuplex).connection
+                if (conn) conn.close().catch(() => {})
+            } catch (_) {}
+            return stream
+        }
+
         return stream
     }
 }

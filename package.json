@@ -34,7 +34,13 @@
     "build:ts": "tsc -p tsconfig.build.json",
     "build:rs": "napi build --platform --release",
     "build:debug": "napi build --platform",
-    "test": "node test.js"
+    "test": "node test.js",
+    "test:stress": "napi build --platform --release && tsc -p tsconfig.build.json && node test/forward_remote_stress.js",
+    "test:echo-stress": "node test/echo_stress.js",
+    "test:echo": "node test/echo_test.js",
+    "test:pipe-flow": "node test/pipe_flow_test.js",
+    "test:pipe-buffer": "node test/pipe_buffer_test.js",
+    "test:ping-pong": "node test/ping_pong_test.js"
   },
   "keywords": [],
   "author": "",
