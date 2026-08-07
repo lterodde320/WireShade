@@ -157,6 +157,7 @@ impl<'a> TxToken for TxTokenVec<'a> {
 #[napi]
 pub struct WireShade {
     cmd_tx: mpsc::Sender<NetworkCommand>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 #[napi]
@@ -171,6 +172,7 @@ impl WireShade {
         listen_port: Option<u16>,
     ) -> Result<Self> {
         let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let private_key_bytes = decode_key(&private_key).map_err(|e| Error::from_reason(format!("Invalid private key: {}", e)))?;
         let peer_key_bytes = decode_key(&peer_public_key).map_err(|e| Error::from_reason(format!("Invalid peer key: {}", e)))?;
@@ -205,7 +207,7 @@ impl WireShade {
 
             let mut device = VirtualDevice::new(1420); 
             
-            let mut socket_set_entries: [SocketStorage; 32] = Default::default();
+            let mut socket_set_entries: Vec<SocketStorage> = (0..128).map(|_| SocketStorage::default()).collect();
             let mut socket_set = SocketSet::new(&mut socket_set_entries[..]);
             
             // Configure interface for IP medium - exactly like river
@@ -450,9 +452,15 @@ impl WireShade {
                                                 }
                                             }
                                         } else {
-                                            eprintln!("[SEND] Socket cannot send right now - state: {:?}. Buffering data.", socket.state());
-                                            // Buffer the data for later
-                                            pending_data.entry(connection_id).or_default().push(data);
+                                            let state = socket.state();
+                                            eprintln!("[SEND] Socket cannot send right now - state: {:?}.", state);
+                                            if state == tcp::State::SynSent || state == tcp::State::Established {
+                                                eprintln!("[SEND] Buffering data for later.");
+                                                pending_data.entry(connection_id).or_default().push(data);
+                                            } else {
+                                                eprintln!("[SEND] Socket in terminal state, discarding data.");
+                                                pending_data.remove(&connection_id);
+                                            }
                                         }
                                     } else {
                                         eprintln!("[SEND] Connection {} not found", connection_id);
@@ -462,6 +470,27 @@ impl WireShade {
                                      if let Some((handle, _)) = connections.get(&connection_id) {
                                         let socket = socket_set.get_mut::<tcp::Socket>(*handle);
                                         socket.close();
+                                        iface.poll(Instant::now(), &mut device, &mut socket_set);
+                                        while let Some(packet) = device.tx_queue.pop_front() {
+                                            match tunn.encapsulate(&packet, &mut dst_buf) {
+                                                TunnResult::WriteToNetwork(b) => {
+                                                    let _ = udp_socket.try_send(b);
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                     }
+                                }
+                                        iface.poll(Instant::now(), &mut device, &mut socket_set);
+                                        while let Some(packet) = device.tx_queue.pop_front() {
+                                            match tunn.encapsulate(&packet, &mut dst_buf) {
+                                                TunnResult::WriteToNetwork(b) => {
+                                                    let _ = udp_socket.try_send(b);
+                                                    eprintln!("[CLOSE] Sent FIN {} bytes through WireGuard", b.len());
+                                                }
+                                                _ => {}
+                                            }
+                                        }
                                      }
                                 }
                                 NetworkCommand::Listen { port, on_connection, on_data, on_close, resp } => {
@@ -649,6 +678,11 @@ impl WireShade {
                                                         }
                                                     }
                                                 }
+                                            } else {
+                                                let state = socket.state();
+                                                if state != tcp::State::SynSent && state != tcp::State::Established && state != tcp::State::SynReceived {
+                                                    pending_data.remove(id);
+                                                }
                                             }
                                         }
                                     }
@@ -669,6 +703,10 @@ impl WireShade {
                          }
                     }
                     _ = tokio::time::sleep(tokio::time::Duration::from_millis(10)) => {}
+                    _ = &mut shutdown_rx => {
+                        eprintln!("[WG] Shutdown signal received, closing tunnel");
+                        break;
+                    }
                 }
                 // Process Device Tx -> WireGuard
                 while let Some(packet) = device.tx_queue.pop_front() {
@@ -689,7 +727,8 @@ impl WireShade {
                      _ => {}
                 }
 
-                let mut to_remove = Vec::new();
+let mut to_remove = Vec::new();
+                let mut to_close = Vec::new();
                 for (id, (handle, ctx)) in connections.iter() {
                      let socket = socket_set.get_mut::<tcp::Socket>(*handle);
                      if socket.can_recv() {
@@ -710,11 +749,15 @@ impl WireShade {
                                  }
                              }
                         }
-                     }
-                     if socket.state() == tcp::State::Closed {
+                    }
+                    let state = socket.state();
+                    if state == tcp::State::CloseWait {
+                        to_close.push(*handle);
+                    }
+                    if state == tcp::State::Closed || state == tcp::State::TimeWait {
                          match ctx {
                              ConnectionContext::Client { on_close, .. } => {
-                                 on_close.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking); 
+                                 on_close.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking);
                              },
                              ConnectionContext::Server { on_close, .. } => {
                                  on_close.call(Ok(*id), ThreadsafeFunctionCallMode::NonBlocking);
@@ -722,6 +765,22 @@ impl WireShade {
                          }
                          to_remove.push(*id);
                      }
+                }
+                for handle in &to_close {
+                    let socket = socket_set.get_mut::<tcp::Socket>(*handle);
+                    socket.close();
+                }
+                if !to_close.is_empty() {
+                    iface.poll(Instant::now(), &mut device, &mut socket_set);
+                    while let Some(packet) = device.tx_queue.pop_front() {
+                        match tunn.encapsulate(&packet, &mut dst_buf) {
+                            TunnResult::WriteToNetwork(b) => {
+                                let _ = udp_socket.try_send(b);
+                                eprintln!("[CLOSE] Sent FIN {} bytes through WireGuard", b.len());
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 for id in to_remove {
                     if let Some((handle, _)) = connections.remove(&id) {
@@ -775,6 +834,11 @@ impl WireShade {
                                     }
                                 }
                             }
+                        }
+                    } else {
+                        let state = socket.state();
+                        if state != tcp::State::SynSent && state != tcp::State::Established && state != tcp::State::SynReceived {
+                            pending_data.remove(id);
                         }
                     }
                 }
@@ -839,7 +903,7 @@ impl WireShade {
             } // end loop
         }); // end spawn
 
-        Ok(Self { cmd_tx })
+        Ok(Self { cmd_tx, shutdown_tx: Some(shutdown_tx) })
     }
 
     #[napi]
@@ -915,6 +979,16 @@ impl WireShade {
             Ok(res) => res,
             Err(_) => Err(Error::from_reason("Ping Task Failed")),
         }
+    }
+
+    /// Gracefully close the WireGuard tunnel and release all resources
+    #[napi]
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+            eprintln!("[WG] close() called, shutdown signal sent");
+        }
+        Ok(())
     }
 }
 
