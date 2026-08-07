@@ -480,7 +480,6 @@ impl WireShade {
                                             }
                                         }
                                      }
-                                }
                                         iface.poll(Instant::now(), &mut device, &mut socket_set);
                                         while let Some(packet) = device.tx_queue.pop_front() {
                                             match tunn.encapsulate(&packet, &mut dst_buf) {
@@ -491,7 +490,6 @@ impl WireShade {
                                                 _ => {}
                                             }
                                         }
-                                     }
                                 }
                                 NetworkCommand::Listen { port, on_connection, on_data, on_close, resp } => {
                                     eprintln!("[LISTEN] Request on port {}", port);
