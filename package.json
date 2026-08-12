@@ -41,7 +41,8 @@
     "test:echo": "node test/echo_test.js",
     "test:pipe-flow": "node test/pipe_flow_test.js",
     "test:pipe-buffer": "node test/pipe_buffer_test.js",
-    "test:ping-pong": "node test/ping_pong_test.js"
+    "test:ping-pong": "node test/ping_pong_test.js",
+    "test:socket-leak": "napi build --platform --release && tsc -p tsconfig.build.json && node test/socket_leak_test.js"
   },
   "keywords": [],
   "author": "",
