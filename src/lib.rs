@@ -70,6 +70,12 @@ enum ConnectionContext {
     }
 }
 
+struct ConnectionMeta {
+    ctx: ConnectionContext,
+    created_at: Instant,
+    terminal_since: Option<Instant>,
+}
+
 // --- Virtual Device (IP) ---
 struct VirtualDevice {
     rx_queue: std::collections::VecDeque<Vec<u8>>,
@@ -240,7 +246,7 @@ impl WireShade {
             let mut pending_pings: HashMap<u16, (oneshot::Sender<Result<u32>>, std::time::Instant)> = HashMap::new();
             let mut ping_seq = 1u16;
 
-            let mut connections: HashMap<u32, (smoltcp::iface::SocketHandle, ConnectionContext)> = HashMap::new();
+            let mut connections: HashMap<u32, (smoltcp::iface::SocketHandle, ConnectionMeta)> = HashMap::new();
             let mut listeners: HashMap<u16, ListenerInfo> = HashMap::new();
             let mut listening_sockets: HashMap<u16, smoltcp::iface::SocketHandle> = HashMap::new();
             // Buffer for pending data when socket can't send yet (e.g., during TCP handshake)
@@ -408,7 +414,7 @@ impl WireShade {
 
                                             let id = next_conn_id;
                                             next_conn_id += 1;
-                                            connections.insert(id, (handle, ConnectionContext::Client { on_data, on_close }));
+                                            connections.insert(id, (handle, ConnectionMeta { ctx: ConnectionContext::Client { on_data, on_close }, created_at: Instant::now(), terminal_since: None }));
 
                                             // CRITICAL: Resolve immediately! 
                                             // JavaScript can start queueing data, and we'll send it when socket is ready
@@ -726,17 +732,17 @@ impl WireShade {
                 }
 
 let mut to_remove = Vec::new();
-                let mut to_close = Vec::new();
-                for (id, (handle, ctx)) in connections.iter() {
+                let now = Instant::now();
+                for (id, (handle, meta)) in connections.iter_mut() {
                      let socket = socket_set.get_mut::<tcp::Socket>(*handle);
                      if socket.can_recv() {
-                         let recv_len = socket.recv_queue(); // Avoid potential issues with empty queue alloc
+                         let recv_len = socket.recv_queue();
                          if recv_len > 0 {
                              let mut data = vec![0; recv_len];
                              if let Ok(len) = socket.recv_slice(&mut data) {
                                  if len > 0 {
                                      let buffer = Buffer::from(data[..len].to_vec());
-                                     match ctx {
+                                     match &meta.ctx {
                                          ConnectionContext::Client { on_data, .. } => {
                                              on_data.call(Ok(buffer), ThreadsafeFunctionCallMode::NonBlocking);
                                          },
@@ -749,41 +755,39 @@ let mut to_remove = Vec::new();
                         }
                     }
                     let state = socket.state();
-                    if state == tcp::State::CloseWait {
-                        to_close.push(*handle);
-                    }
-                    if state == tcp::State::Closed || state == tcp::State::TimeWait {
-                         match ctx {
-                             ConnectionContext::Client { on_close, .. } => {
-                                 on_close.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking);
-                             },
-                             ConnectionContext::Server { on_close, .. } => {
-                                 on_close.call(Ok(*id), ThreadsafeFunctionCallMode::NonBlocking);
-                             }
-                         }
-                         to_remove.push(*id);
-                     }
-                }
-                for handle in &to_close {
-                    let socket = socket_set.get_mut::<tcp::Socket>(*handle);
-                    socket.close();
-                }
-                if !to_close.is_empty() {
-                    iface.poll(Instant::now(), &mut device, &mut socket_set);
-                    while let Some(packet) = device.tx_queue.pop_front() {
-                        match tunn.encapsulate(&packet, &mut dst_buf) {
-                            TunnResult::WriteToNetwork(b) => {
-                                let _ = udp_socket.try_send(b);
-                                eprintln!("[CLOSE] Sent FIN {} bytes through WireGuard", b.len());
+                    match evaluate_connection(state, meta.terminal_since, now, meta.created_at) {
+                        ConnectionAction::Remove => {
+                            match &meta.ctx {
+                                ConnectionContext::Client { on_close, .. } => {
+                                    on_close.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking);
+                                },
+                                ConnectionContext::Server { on_close, .. } => {
+                                    on_close.call(Ok(*id), ThreadsafeFunctionCallMode::NonBlocking);
+                                }
                             }
-                            _ => {}
+                            to_remove.push(*id);
+                        }
+                        ConnectionAction::Close => {
+                            socket.close();
+                            meta.terminal_since.get_or_insert(now);
+                        }
+                        ConnectionAction::None => {
+                            let is_terminal = matches!(state,
+                                tcp::State::CloseWait | tcp::State::FinWait1 | tcp::State::FinWait2 |
+                                tcp::State::LastAck | tcp::State::Closing
+                            );
+                            if is_terminal {
+                                meta.terminal_since.get_or_insert(now);
+                            } else {
+                                meta.terminal_since = None;
+                            }
                         }
                     }
                 }
                 for id in to_remove {
                     if let Some((handle, _)) = connections.remove(&id) {
                          socket_set.remove(handle);
-                         pending_data.remove(&id); // Clean up pending data for closed connections
+                         pending_data.remove(&id);
                     }
                 }
 
@@ -860,10 +864,10 @@ let mut to_remove = Vec::new();
                                                 let remote_ip = match remote.addr { IpAddress::Ipv4(ip) => ip.to_string(), _ => "unknown".to_string() };
                                                 let remote_port = remote.port;
                                                 
-                                                connections.insert(id, (handle, ConnectionContext::Server {
+                                                connections.insert(id, (handle, ConnectionMeta { ctx: ConnectionContext::Server {
                                                     on_data: info.on_data.clone(),
                                                     on_close: info.on_close.clone()
-                                                }));
+                                                }, created_at: Instant::now(), terminal_since: None }));
 
                                                 info.on_connection.call(Ok((id, remote_ip.clone(), remote_port)), ThreadsafeFunctionCallMode::NonBlocking);
                                                 
@@ -1025,4 +1029,207 @@ fn decode_key(key: &str) -> std::result::Result<[u8; 32], String> {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&bytes);
     Ok(arr)
+}
+
+// ── Connection lifecycle evaluation ─────────────────────────────────
+
+const TERMINAL_STATE_TIMEOUT_SECS: i64 = 30;
+const MAX_CONNECTION_LIFETIME_SECS: i64 = 300;
+
+#[derive(Debug)]
+enum ConnectionAction {
+    None,
+    Close,
+    Remove,
+}
+
+fn evaluate_connection(
+    state: tcp::State,
+    terminal_since: Option<Instant>,
+    now: Instant,
+    created_at: Instant,
+) -> ConnectionAction {
+    let max_lifetime = smoltcp::time::Duration::from_secs(MAX_CONNECTION_LIFETIME_SECS as u64);
+    if now - created_at >= max_lifetime {
+        return ConnectionAction::Remove;
+    }
+
+    let timeout = smoltcp::time::Duration::from_secs(TERMINAL_STATE_TIMEOUT_SECS as u64);
+
+    match state {
+        tcp::State::Closed | tcp::State::TimeWait => ConnectionAction::Remove,
+        tcp::State::CloseWait => {
+            if let Some(entered_at) = terminal_since {
+                if now - entered_at >= timeout {
+                    ConnectionAction::Remove
+                } else {
+                    ConnectionAction::None
+                }
+            } else {
+                ConnectionAction::Close
+            }
+        }
+        tcp::State::FinWait1 | tcp::State::FinWait2 | tcp::State::LastAck | tcp::State::Closing => {
+            if let Some(entered_at) = terminal_since {
+                if now - entered_at >= timeout {
+                    ConnectionAction::Remove
+                } else {
+                    ConnectionAction::None
+                }
+            } else {
+                ConnectionAction::None
+            }
+        }
+        _ => ConnectionAction::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smoltcp::iface::{SocketSet, SocketStorage};
+    use smoltcp::socket::tcp;
+use smoltcp::time::{Instant, Duration};
+
+    fn secs(n: i64) -> Instant {
+        Instant::from_secs(n)
+    }
+
+    // ── Test 1: evaluate_connection state machine ──────────────────
+
+    #[test]
+    fn established_healthy_returns_none() {
+        let action = evaluate_connection(tcp::State::Established, None, secs(110), secs(100));
+        assert!(matches!(action, ConnectionAction::None));
+    }
+
+    #[test]
+    fn synsent_healthy_returns_none() {
+        let action = evaluate_connection(tcp::State::SynSent, None, secs(110), secs(100));
+        assert!(matches!(action, ConnectionAction::None));
+    }
+
+    #[test]
+    fn closewait_fresh_returns_close() {
+        let action = evaluate_connection(tcp::State::CloseWait, None, secs(110), secs(100));
+        assert!(matches!(action, ConnectionAction::Close));
+    }
+
+    #[test]
+    fn closewait_within_timeout_returns_none() {
+        let action = evaluate_connection(tcp::State::CloseWait, Some(secs(200)), secs(220), secs(100));
+        assert!(matches!(action, ConnectionAction::None),
+            "should wait within timeout, got {:?}", action);
+    }
+
+    #[test]
+    fn closewait_past_timeout_returns_remove() {
+        let action = evaluate_connection(tcp::State::CloseWait, Some(secs(200)), secs(250), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove),
+            "CloseWait past timeout must be removed");
+    }
+
+    #[test]
+    fn closed_returns_remove_immediately() {
+        let action = evaluate_connection(tcp::State::Closed, None, secs(110), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove));
+    }
+
+    #[test]
+    fn timewait_returns_remove_immediately() {
+        let action = evaluate_connection(tcp::State::TimeWait, None, secs(110), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove));
+    }
+
+    #[test]
+    fn finwait1_within_timeout_returns_none() {
+        let action = evaluate_connection(tcp::State::FinWait1, Some(secs(200)), secs(220), secs(100));
+        assert!(matches!(action, ConnectionAction::None),
+            "FinWait1 within timeout should not be removed, got {:?}", action);
+    }
+
+    #[test]
+    fn finwait1_past_timeout_returns_remove() {
+        let action = evaluate_connection(tcp::State::FinWait1, Some(secs(200)), secs(250), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove),
+            "FinWait1 past timeout must be removed to prevent SocketSet leak");
+    }
+
+    #[test]
+    fn finwait2_past_timeout_returns_remove() {
+        let action = evaluate_connection(tcp::State::FinWait2, Some(secs(200)), secs(250), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove),
+            "FinWait2 past timeout must be removed to prevent SocketSet leak");
+    }
+
+    #[test]
+    fn lastack_past_timeout_returns_remove() {
+        let action = evaluate_connection(tcp::State::LastAck, Some(secs(200)), secs(250), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove),
+            "LastAck past timeout must be removed to prevent SocketSet leak");
+    }
+
+    #[test]
+    fn closing_past_timeout_returns_remove() {
+        let action = evaluate_connection(tcp::State::Closing, Some(secs(200)), secs(250), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove),
+            "Closing past timeout must be removed to prevent SocketSet leak");
+    }
+
+    #[test]
+    fn established_past_max_lifetime_returns_remove() {
+        let action = evaluate_connection(tcp::State::Established, None, secs(500), secs(100));
+        assert!(matches!(action, ConnectionAction::Remove),
+            "connections past max lifetime must be removed");
+    }
+
+    #[test]
+    fn finwait1_just_entered_terminal_returns_none() {
+        let action = evaluate_connection(tcp::State::FinWait1, None, secs(110), secs(100));
+        assert!(matches!(action, ConnectionAction::None),
+            "FinWait1 without terminal_since should not be removed");
+    }
+
+    // ── Test 2: SocketSet slot accounting ─────────────────────────
+
+    fn make_tcp_socket() -> tcp::Socket<'static> {
+        let rx_buffer = tcp::SocketBuffer::new(vec![0u8; 256]);
+        let tx_buffer = tcp::SocketBuffer::new(vec![0u8; 256]);
+        tcp::Socket::new(rx_buffer, tx_buffer)
+    }
+
+    #[test]
+    fn socket_set_reuses_freed_slots() {
+        let mut storage = [SocketStorage::EMPTY; 4];
+        let mut set = SocketSet::new(&mut storage[..]);
+        let h1 = set.add(make_tcp_socket());
+        let h2 = set.add(make_tcp_socket());
+        let _h3 = set.add(make_tcp_socket());
+        let _h4 = set.add(make_tcp_socket());
+        set.remove(h1);
+        set.remove(h2);
+        let _h5 = set.add(make_tcp_socket());
+        let _h6 = set.add(make_tcp_socket());
+    }
+
+    #[test]
+    #[should_panic(expected = "adding a socket to a full SocketSet")]
+    fn socket_set_panics_on_overflow() {
+        let mut storage = [SocketStorage::EMPTY; 2];
+        let mut set = SocketSet::new(&mut storage[..]);
+        let _h1 = set.add(make_tcp_socket());
+        let _h2 = set.add(make_tcp_socket());
+        let _h3 = set.add(make_tcp_socket());
+    }
+
+    #[test]
+    fn socket_set_handle_valid_after_reuse() {
+        let mut storage = [SocketStorage::EMPTY; 2];
+        let mut set = SocketSet::new(&mut storage[..]);
+        let h1 = set.add(make_tcp_socket());
+        set.remove(h1);
+        let h2 = set.add(make_tcp_socket());
+        let socket = set.get_mut::<tcp::Socket>(h2);
+        assert_eq!(socket.state(), tcp::State::Closed);
+    }
 }
