@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import * as path from 'node:path'
 import type { NativeWireShade as NativeWireShadeType } from './types'
 
 function isMusl(): boolean {
@@ -39,13 +40,37 @@ function resolveBindingName(): string {
     }
 }
 
-let binding: { WireShade: new (...args: any[]) => NativeWireShadeType }
-try {
-    binding = require(resolveBindingName())
-} catch (e: unknown) {
-    const err = new Error(`Could not load native binding for ${process.platform}-${process.arch}`)
-    ;(err as Error & { cause?: unknown }).cause = e
-    throw err
+function resolveBindingBasename(): string {
+    return path.basename(resolveBindingName())
 }
+
+function loadBinding(): { WireShade: new (...args: any[]) => NativeWireShadeType } {
+    try {
+        return require(resolveBindingName())
+    } catch (primaryError: unknown) {
+        const basename = resolveBindingBasename()
+        const candidates: string[] = [
+            path.join(path.dirname(process.execPath), basename),
+        ]
+        const bundleDir = process.env.TUNLS_BUNDLE_DIR
+        if (bundleDir) {
+            candidates.push(path.join(bundleDir, basename))
+        }
+
+        for (const candidate of candidates) {
+            try {
+                return require(candidate)
+            } catch {
+                // try next candidate
+            }
+        }
+
+        const err = new Error(`Could not load native binding for ${process.platform}-${process.arch}`)
+        ;(err as Error & { cause?: unknown }).cause = primaryError
+        throw err
+    }
+}
+
+const binding = loadBinding()
 
 export const NativeWireShadeClass = binding.WireShade
