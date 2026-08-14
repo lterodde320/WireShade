@@ -16,18 +16,7 @@ import type {
   AgentRecord,
   HttpWrapper,
 } from "./types";
-
-let binding: { WireShade: new (...args: any[]) => NativeWireShadeType };
-try {
-  binding = require("../wireshade.node");
-} catch (e) {
-  try {
-    binding = require("../wireshade.win32-x64-msvc.node");
-  } catch (e2: any) {
-    throw new Error("Could not load native binding: " + e2.message);
-  }
-}
-const { WireShade: NativeWireShadeClass } = binding;
+import { NativeWireShadeClass } from "./native";
 
 export const ConnectionStateValue = {
   DISCONNECTED: "disconnected",
