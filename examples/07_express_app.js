@@ -1,5 +1,5 @@
 const express = require('express');
-const { WireShade } = require('wireshade');
+const { WireShade } = require('@tunls/wireshade');
 const http = require('http');
 const path = require('path');
 

@@ -54,7 +54,7 @@ This architecture means:
 ## 📦 Installation
 
 ```bash
-npm install wireshade
+npm install @tunls/wireshade
 ```
 
 _Note: Windows users need basic build tools (Visual Studio Build Tools) if prebuilds are not available, but prebuilt binaries are planned._
@@ -65,7 +65,7 @@ _Note: Windows users need basic build tools (Visual Studio Build Tools) if prebu
 
 All examples assume you have initialized the client:
 ```javascript
-const { WireShade } = require('wireshade');
+const { WireShade } = require('@tunls/wireshade');
 const client = new WireShade('./wg0.conf');
 await client.start();
 ```
@@ -118,7 +118,7 @@ const response = await fetch('https://internal.service/api', {
 You can run two WireShade instances locally to establish a P2P VPN tunnel for testing, connecting them directly via local UDP ports without needing a real server.
 
 ```javascript
-const { WireShade, generateKeyPair } = require('wireshade');
+const { WireShade, generateKeyPair } = require('@tunls/wireshade');
 
 const keyA = generateKeyPair();
 const keyB = generateKeyPair();
@@ -179,7 +179,7 @@ Make your local server accessible **only** via the VPN (Reverse Tunneling).
 ```javascript
 const express = require('express');
 const http = require('http');
-const { WireShadeServer } = require('wireshade');
+const { WireShadeServer } = require('@tunls/wireshade');
 
 // 1. Setup your App
 const app = express();

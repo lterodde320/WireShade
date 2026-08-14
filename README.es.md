@@ -39,7 +39,7 @@ WireShade resuelve desafíos complejos de implementación de redes con una soluc
 ## 📦 Instalación
 
 ```bash
-npm install wireshade
+npm install @tunls/wireshade
 ```
 
 ---
@@ -48,7 +48,7 @@ npm install wireshade
 
 Todos los ejemplos asumen que has inicializado el cliente:
 ```javascript
-const { WireShade } = require('wireshade');
+const { WireShade } = require('@tunls/wireshade');
 const client = new WireShade('./wg0.conf');
 await client.start();
 ```
@@ -81,7 +81,7 @@ const response = await axios.get('https://internal.service/api', {
 Puedes ejecutar dos instancias de WireShade localmente para establecer un túnel VPN P2P para pruebas, conectándolas directamente a través de puertos UDP locales.
 
 ```javascript
-const { WireShade, generateKeyPair } = require('wireshade');
+const { WireShade, generateKeyPair } = require('@tunls/wireshade');
 
 const keyA = generateKeyPair();
 const keyB = generateKeyPair();
@@ -135,7 +135,7 @@ Haz que tu servidor local sea accesible **solo** a través de la VPN.
 ```javascript
 const express = require('express');
 const http = require('http');
-const { WireShadeServer } = require('wireshade');
+const { WireShadeServer } = require('@tunls/wireshade');
 
 const app = express();
 app.get('/', (req, res) => res.send('🎉 ¡Oculto dentro de la VPN!'));

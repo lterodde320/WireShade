@@ -39,7 +39,7 @@ WireShade 以干净的原生用户态解决方案解决了复杂的网络实现�
 ## 📦 安装
 
 ```bash
-npm install wireshade
+npm install @tunls/wireshade
 ```
 
 ---
@@ -48,7 +48,7 @@ npm install wireshade
 
 所有示例均假设您已初始化客户端：
 ```javascript
-const { WireShade } = require('wireshade');
+const { WireShade } = require('@tunls/wireshade');
 const client = new WireShade('./wg0.conf');
 await client.start();
 ```
@@ -81,7 +81,7 @@ const response = await axios.get('https://internal.service/api', {
 您可以在本地运行两个 WireShade 实例，建立用于测试的 P2P VPN 隧道，它们将通过本地 UDP 端口直接连接。
 
 ```javascript
-const { WireShade, generateKeyPair } = require('wireshade');
+const { WireShade, generateKeyPair } = require('@tunls/wireshade');
 
 const keyA = generateKeyPair();
 const keyB = generateKeyPair();
@@ -135,7 +135,7 @@ ws.on('open', () => console.log('已连接到 VPN WebSocket！'));
 ```javascript
 const express = require('express');
 const http = require('http');
-const { WireShadeServer } = require('wireshade');
+const { WireShadeServer } = require('@tunls/wireshade');
 
 const app = express();
 app.get('/', (req, res) => res.send('🎉 隐藏在 VPN 内部！'));
